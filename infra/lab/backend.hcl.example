@@ -1,0 +1,10 @@
+# Backend settings for running the lab stack from your laptop.
+# Copy to backend.hcl (git ignores it), fill in your account ID, then:
+#   terraform init -backend-config=backend.hcl
+#
+# The bootstrap stack prints the exact init command too:
+#   terraform -chdir=infra/bootstrap output -raw local_lab_init_command
+
+bucket = "freelab-tfstate-123456789012-eu-central-1"
+key    = "lab/terraform.tfstate"
+region = "eu-central-1"

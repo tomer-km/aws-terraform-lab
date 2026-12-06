@@ -1,0 +1,20 @@
+# Only needed when you run the lab stack from your laptop. In CI, the
+# workflows pass these as TF_VAR_* environment variables from repository
+# variables. Copy to terraform.tfvars (git ignores it) and edit.
+
+region            = "eu-central-1"
+alert_email       = "you@example.com"
+github_repository = "your-user/freelab"
+
+# Lock the web tier to your own IP (find it with: curl -s https://checkip.amazonaws.com).
+# Note: the pipeline's smoke test can't reach a locked-down site, so also set the
+# GitHub repository variable SMOKE_TEST=false.
+# allowed_http_cidrs = ["203.0.113.7/32"]
+
+# Everything below has sensible defaults.
+# api_instance_count  = 1
+# instance_type       = null        # auto-selects a free tier eligible type
+# nightly_stop_cron   = "cron(0 20 * * ? *)"
+# schedule_timezone   = "Asia/Jerusalem"
+# banner_message      = "Running on the AWS free tier."
+# deploy_poll_seconds = 300

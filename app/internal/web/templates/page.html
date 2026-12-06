@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>freelab notes</title>
+  <style>
+    :root { --bg: #f6f5f1; --card: #ffffff; --ink: #1f2328; --muted: #6a737d; --accent: #2f6f5e; --line: #e3e1da; --warn: #9a3412; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #15171a; --card: #1d2024; --ink: #e8e6e1; --muted: #9aa1a9; --accent: #6fbfa6; --line: #2c3036; --warn: #fdba74; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 640px; margin: 0 auto; padding: 32px 16px 48px; }
+    h1 { font-size: 24px; margin: 0 0 4px; }
+    .banner { color: var(--muted); margin: 0 0 24px; }
+    form.add { display: flex; gap: 8px; margin-bottom: 16px; }
+    input[type=text] { flex: 1; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; }
+    button { padding: 10px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; cursor: pointer; }
+    button.link { background: none; color: var(--muted); padding: 0; font-size: 14px; }
+    .error { color: var(--warn); margin: 0 0 16px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 8px; display: flex; justify-content: space-between; gap: 12px; }
+    .meta { color: var(--muted); font-size: 13px; }
+    footer { margin-top: 32px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+    code { font-size: 12px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>freelab notes</h1>
+  <p class="banner">{{.Banner}}</p>
+
+  {{with .Error}}<p class="error">{{.}}</p>{{end}}
+
+  <form class="add" method="post" action="/notes">
+    <input type="text" name="text" maxlength="{{.MaxLen}}" placeholder="Write a note" required autofocus>
+    <button type="submit">Add</button>
+  </form>
+
+  <ul>
+    {{range .Notes}}
+    <li>
+      <div>
+        <div>{{.Text}}</div>
+        <div class="meta">{{since .CreatedAt}} ago</div>
+      </div>
+      <form method="post" action="/notes/{{.ID}}/delete">
+        <button class="link" type="submit">delete</button>
+      </form>
+    </li>
+    {{else}}
+    <li class="meta">No notes yet.</li>
+    {{end}}
+  </ul>
+
+  <footer>
+    web <code>{{.WebVersion}}</code> on <code>{{.WebInstance}}</code>
+    {{with .APIInstance}} &middot; answered by api on <code>{{.}}</code>{{end}}
+  </footer>
+</main>
+</body>
+</html>

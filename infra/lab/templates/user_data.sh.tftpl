@@ -1,0 +1,198 @@
+#!/bin/bash
+# freelab first-boot setup for the ${service} instance.
+#
+# Rendered by Terraform templatefile() and run once by cloud-init, as root.
+# Output goes to /var/log/cloud-init-output.log on the instance.
+#
+# Template note: Terraform interpolates dollar-brace and percent-brace
+# sequences, so this script avoids bash's brace syntax. The agent script is
+# inserted as a value, so its own braces are left alone.
+set -euo pipefail
+umask 022
+
+# --- service account and directories ---------------------------------------------
+id freelab >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin freelab
+install -d -m 0755 /etc/freelab /opt/freelab/${service}/releases /var/log/freelab
+
+# --- configuration -----------------------------------------------------------------
+cat >/etc/freelab/${service}.env <<'FREELAB_EOF'
+%{ for key, value in env ~}
+${key}=${value}
+%{ endfor ~}
+FREELAB_EOF
+
+cat >/etc/freelab/agent.env <<'FREELAB_EOF'
+SERVICE=${service}
+BUCKET=${bucket}
+AWS_REGION=${region}
+HEALTH_URL=http://127.0.0.1:${port}/healthz
+FREELAB_EOF
+
+# --- deploy agent (deploy/freelab-agent.sh in the repository) ---------------------
+cat >/usr/local/bin/freelab-agent <<'FREELAB_AGENT_EOF'
+${agent_script}
+FREELAB_AGENT_EOF
+chmod 0755 /usr/local/bin/freelab-agent
+
+# --- the service ---------------------------------------------------------------------
+# Runs as an unprivileged user with systemd sandboxing. Check the result on the
+# instance with: systemd-analyze security freelab-${service}
+cat >/etc/systemd/system/freelab-${service}.service <<'FREELAB_EOF'
+[Unit]
+Description=freelab ${service} service
+After=network-online.target
+Wants=network-online.target
+# Skipped (not failed) until the agent has installed the first release.
+ConditionPathExists=/opt/freelab/${service}/current/${service}
+
+[Service]
+Type=simple
+User=freelab
+Group=freelab
+EnvironmentFile=/etc/freelab/${service}.env
+ExecStart=/opt/freelab/${service}/current/${service}
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+StandardOutput=append:/var/log/freelab/${service}.log
+StandardError=inherit
+%{ if port < 1024 ~}
+# Port ${port} is privileged. Grant just that capability instead of running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+%{ else ~}
+CapabilityBoundingSet=
+%{ endif ~}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+FREELAB_EOF
+
+# --- the agent's service and timer -----------------------------------------------------
+cat >/etc/systemd/system/freelab-agent.service <<'FREELAB_EOF'
+[Unit]
+Description=freelab deploy agent for ${service}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/freelab/agent.env
+ExecStart=/usr/local/bin/freelab-agent
+TimeoutStartSec=5min
+StandardOutput=append:/var/log/freelab/agent.log
+StandardError=inherit
+FREELAB_EOF
+
+cat >/etc/systemd/system/freelab-agent.timer <<'FREELAB_EOF'
+[Unit]
+Description=Check S3 for a new freelab ${service} release
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=${poll_seconds}s
+# Spreads requests out so a fleet doesn't hit S3 at the same second.
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target
+FREELAB_EOF
+
+# --- log rotation ------------------------------------------------------------------------
+# copytruncate because systemd keeps the log files open in append mode.
+cat >/etc/logrotate.d/freelab <<'FREELAB_EOF'
+/var/log/freelab/*.log {
+    daily
+    rotate 3
+    maxsize 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+FREELAB_EOF
+
+# --- start ------------------------------------------------------------------------------
+# The essentials are in place, so start them before the optional extras below.
+systemctl daemon-reload
+systemctl enable freelab-${service}.service
+systemctl enable --now freelab-agent.timer
+# Deploy right away instead of waiting for the timer.
+systemctl start --no-block freelab-agent.service
+
+# --- optional extras: a failure here must not break the instance -------------------
+set +e
+
+retry() { # retry <command...>: three attempts, 10 seconds apart
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    echo "attempt $attempt failed: $*"
+    sleep 10
+  done
+  return 1
+}
+
+rpm -q logrotate >/dev/null 2>&1 || retry dnf install -y logrotate || echo "warning: logrotate is not installed"
+systemctl enable --now logrotate.timer 2>/dev/null
+
+%{ if disable_ssm ~}
+# The private subnet has no route to Systems Manager, so stop the SSM agent
+# retrying forever. Use EC2 Instance Connect Endpoint for a shell instead.
+systemctl disable --now amazon-ssm-agent 2>/dev/null
+
+%{ endif ~}
+%{ if ship_logs ~}
+# CloudWatch agent: ship the service and deploy agent logs. This instance has
+# internet access through the internet gateway, so dnf can install it.
+if retry dnf install -y --setopt=install_weak_deps=False amazon-cloudwatch-agent; then
+  cat >/opt/aws/amazon-cloudwatch-agent/etc/freelab.json <<'FREELAB_EOF'
+{
+  "agent": { "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/freelab/${service}.log",
+            "log_group_name": "${log_group}",
+            "log_stream_name": "{instance_id}/${service}"
+          },
+          {
+            "file_path": "/var/log/freelab/agent.log",
+            "log_group_name": "${log_group}",
+            "log_stream_name": "{instance_id}/agent"
+          }
+        ]
+      }
+    }
+  }
+}
+FREELAB_EOF
+  /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/freelab.json ||
+    echo "warning: the CloudWatch agent didn't start"
+else
+  echo "warning: couldn't install the CloudWatch agent; logs stay on the instance in /var/log/freelab"
+fi
+
+%{ endif ~}
+echo "freelab ${service} bootstrap complete"
