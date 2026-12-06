@@ -1,0 +1,260 @@
+# App pipeline: test, build, publish, smoke test.
+#
+#   pull request  -> test + agent test + build (nothing leaves GitHub)
+#   push to main  -> the same, then publish the release to S3 and wait until
+#                    the running instances report the new version
+#
+# Deployment is pull-based: this workflow never connects to the instances. It
+# uploads the binaries, then moves the releases/current.json pointer. The
+# agent on each instance notices within deploy_poll_seconds and rolls forward
+# (or back, if the new version fails its health check).
+name: app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "deploy/**"
+      - ".github/workflows/app.yml"
+  pull_request:
+    paths:
+      - "app/**"
+      - "deploy/**"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+# Best practice: the default token can only read. Jobs that need more ask for it.
+permissions:
+  contents: read
+
+# One run per branch. A new push to a PR cancels the old run; runs on main are
+# never cancelled halfway through a publish.
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # adds -o pipefail, which the implicit default shell doesn't
+
+jobs:
+  test:
+    name: Go tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          # Standard library only, so there's no go.sum; key the cache on go.mod.
+          cache-dependency-path: app/go.mod
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::Run gofmt -w on: $unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Unit tests (race detector, coverage)
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        run: |
+          {
+            echo "### Go test coverage"
+            echo '```'
+            go tool cover -func=coverage.out
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  agent-test:
+    name: Deploy agent tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.mod
+
+      # shellcheck comes preinstalled on GitHub's Ubuntu runners.
+      - name: shellcheck
+        run: shellcheck deploy/*.sh
+
+      - name: Agent scenarios (deploy, no-op, bad checksum, rollback)
+        run: bash deploy/agent_test.sh
+
+  build:
+    name: Build ${{ matrix.service }} linux/${{ matrix.goarch }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [web, api]
+        # amd64 for t2/t3 instances, arm64 for Graviton (t4g). The agent picks
+        # the one that matches its instance.
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.mod
+
+      - name: Compute the version
+        run: echo "VERSION=r${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}" >>"$GITHUB_ENV"
+
+      # Static binary (CGO off), reproducible paths (-trimpath), version
+      # stamped in at link time. Go cross-compiles, so no ARM runner is needed.
+      - name: Build
+        working-directory: app
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          name="${SERVICE}-linux-${GOARCH}"
+          mkdir -p ../dist
+          go build -trimpath \
+            -ldflags "-s -w -X freelab/internal/buildinfo.Version=${VERSION}" \
+            -o "../dist/${name}" "./cmd/${SERVICE}"
+          cd ../dist
+          sha256sum "$name" >"${name}.sha256"
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service }}-linux-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build, agent-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # The AWS role trusts only jobs in this GitHub environment. Add protection
+    # rules to it (Settings > Environments > app) to control who can release.
+    environment: app
+    # Shared with release-rollback.yml so two writers never race on current.json.
+    concurrency:
+      group: freelab-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # lets the job request an OIDC token for AWS
+    env:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - name: Check repository variables
+        run: |
+          for v in AWS_ACCOUNT_ID AWS_REGION; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::Repository variable $v is not set. See README.md, step 3."
+              exit 1
+            fi
+          done
+          echo "BUCKET=freelab-artifacts-${AWS_ACCOUNT_ID}-${AWS_REGION}" >>"$GITHUB_ENV"
+          echo "VERSION=r${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}" >>"$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The same checksum files the instances verify against.
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum --check *.sha256
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-publisher
+          role-session-name: freelab-publish-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Upload binaries
+        run: aws s3 cp dist/ "s3://${BUCKET}/releases/${VERSION}/" --recursive --only-show-errors
+
+      # current.json is written last, so an instance can never see a pointer to
+      # a release that is only half uploaded.
+      - name: Move the release pointer
+        run: |
+          # Runs can finish out of order. Never move the pointer backwards.
+          current="$(aws s3 cp "s3://${BUCKET}/releases/current.json" - 2>/dev/null | jq -r '.version // empty' || true)"
+          current_run="$(sed -n 's/^r\([0-9]*\)-.*/\1/p' <<<"$current")"
+          if [[ -n "$current_run" ]] && ((current_run > GITHUB_RUN_NUMBER)); then
+            echo "::notice::Release $current is newer than $VERSION; leaving the pointer alone."
+            exit 0
+          fi
+          jq -n --arg version "$VERSION" --arg commit "$GITHUB_SHA" --arg published_at "$(date -u +%FT%TZ)" \
+            '{version: $version, commit: $commit, published_at: $published_at}' >current.json
+          aws s3 cp current.json "s3://${BUCKET}/releases/current.json" \
+            --only-show-errors --content-type application/json --cache-control no-cache
+          {
+            echo "### Published $VERSION"
+            echo "Commit: \`$GITHUB_SHA\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # Turn off with the repository variable SMOKE_TEST=false, for example when
+      # allowed_http_cidrs blocks GitHub's runners.
+      - name: Smoke test (wait for the instances to roll forward)
+        if: vars.SMOKE_TEST != 'false'
+        run: |
+          ip="$(aws ec2 describe-instances \
+            --filters Name=tag:Project,Values=freelab Name=tag:Service,Values=web Name=instance-state-name,Values=running \
+            --query 'Reservations[].Instances[].PublicIpAddress' --output text)"
+          if [[ -z "$ip" || "$ip" == "None" ]]; then
+            echo "::notice::No running web instance (lab not created yet, or stopped). Instances pick up $VERSION when they start."
+            exit 0
+          fi
+
+          url="http://${ip}/version"
+          echo "Polling $url for $VERSION"
+          deadline=$((SECONDS + 900))
+          while ((SECONDS < deadline)); do
+            body="$(curl -fsS --max-time 5 "$url" 2>/dev/null || true)"
+            web="$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)"
+            api="$(jq -r '.api_version // empty' <<<"$body" 2>/dev/null || true)"
+            echo "web=${web:-unreachable} api=${api:-unreachable}"
+            if [[ "$web" == "$VERSION" && "$api" == "$VERSION" ]]; then
+              echo "Smoke test passed: http://${ip}/ runs $VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "::error::The instances didn't report $VERSION within 15 minutes. If a health check failed, the agent rolled back: check /var/log/freelab/agent.log or the CloudWatch log group /freelab/web."
+          exit 1
+
+      # Keep the newest 5 releases (rollback targets); delete the rest.
+      - name: Prune old releases
+        run: |
+          live="$(aws s3 cp "s3://${BUCKET}/releases/current.json" - | jq -r .version)"
+          aws s3api list-objects-v2 --bucket "$BUCKET" --prefix releases/ --delimiter / \
+            --query 'CommonPrefixes[].Prefix' --output text |
+            tr '\t' '\n' | sed -n 's#^releases/\(.*\)/$#\1#p' | sort -V | head -n -5 |
+            while read -r old; do
+              [[ -z "$old" || "$old" == "$live" ]] && continue
+              echo "Deleting releases/$old/"
+              aws s3 rm "s3://${BUCKET}/releases/${old}/" --recursive --only-show-errors
+            done

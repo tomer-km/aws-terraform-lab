@@ -1,0 +1,80 @@
+# Roll the app back (or forward) to any release still in S3.
+#
+# Run it with an empty version to list the available releases. With a
+# version, it checks that every binary exists and then moves
+# releases/current.json. The instances deploy it on their next poll.
+#
+# This is the "rollback is just another deploy" pattern: the same pointer,
+# the same agent, the same health checks.
+name: release-rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to deploy, for example r42-1a2b3c4. Leave empty to list releases.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rollback:
+    name: ${{ inputs.version && format('Deploy {0}', inputs.version) || 'List releases' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: app
+    concurrency:
+      group: freelab-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BUCKET: freelab-artifacts-${{ vars.AWS_ACCOUNT_ID }}-${{ vars.AWS_REGION }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-publisher
+          role-session-name: freelab-rollback-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: List releases
+        run: |
+          live="$(aws s3 cp "s3://${BUCKET}/releases/current.json" - 2>/dev/null | jq -r '.version // empty' || true)"
+          {
+            echo "### Releases in S3"
+            echo
+            aws s3api list-objects-v2 --bucket "$BUCKET" --prefix releases/ --delimiter / \
+              --query 'CommonPrefixes[].Prefix' --output text |
+              tr '\t' '\n' | sed -n 's#^releases/\(.*\)/$#\1#p' | sort -rV |
+              while read -r v; do
+                if [[ "$v" == "$live" ]]; then echo "- \`$v\` (live)"; else echo "- \`$v\`"; fi
+              done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Move the release pointer
+        if: inputs.version != ''
+        run: |
+          if [[ ! "$VERSION" =~ ^r[0-9]+-[0-9a-f]{7}$ ]]; then
+            echo "::error::'$VERSION' doesn't look like a release (expected r<run>-<sha>)."
+            exit 1
+          fi
+          for f in web-linux-amd64 web-linux-arm64 api-linux-amd64 api-linux-arm64; do
+            if ! aws s3api head-object --bucket "$BUCKET" --key "releases/${VERSION}/${f}" >/dev/null 2>&1; then
+              echo "::error::releases/${VERSION}/${f} is missing. Pick a release from the list above."
+              exit 1
+            fi
+          done
+          commit="$(sed 's/^r[0-9]*-//' <<<"$VERSION")"
+          jq -n --arg version "$VERSION" --arg commit "$commit" --arg published_at "$(date -u +%FT%TZ)" --arg by "$GITHUB_ACTOR" \
+            '{version: $version, commit: $commit, published_at: $published_at, rollback_by: $by}' >current.json
+          aws s3 cp current.json "s3://${BUCKET}/releases/current.json" \
+            --only-show-errors --content-type application/json --cache-control no-cache
+          echo "Pointer moved to $VERSION. Instances deploy it within a few minutes." | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,75 @@
+# Tear the lab stack down from the Actions tab. Type the confirmation phrase
+# to run it. The bootstrap stack (state bucket, artifact bucket, CI roles and
+# budget) stays, so a later push to infra/ recreates the lab in a few minutes.
+name: lab-destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "destroy freelab" to confirm
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TF_VERSION: "~1.14"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+  TF_VAR_github_repository: ${{ github.repository }}
+  TF_VAR_allowed_http_cidrs: ${{ vars.ALLOWED_HTTP_CIDRS || '["0.0.0.0/0"]' }}
+  TF_VAR_schedule_timezone: ${{ vars.SCHEDULE_TIMEZONE || 'UTC' }}
+  TF_VAR_api_instance_count: ${{ vars.API_INSTANCE_COUNT || '1' }}
+
+jobs:
+  destroy:
+    name: Destroy infra/lab
+    if: inputs.confirm == 'destroy freelab' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: infra
+    concurrency:
+      group: terraform-lab
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/lab
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-apply
+          role-session-name: freelab-destroy-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=freelab-tfstate-${AWS_ACCOUNT_ID}-${AWS_REGION}" \
+            -backend-config="key=lab/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: terraform destroy
+        run: |
+          terraform plan -destroy -no-color -lock-timeout=5m -out=destroy.tfplan
+          terraform apply -no-color -lock-timeout=5m destroy.tfplan
+          echo "### Lab destroyed. The bootstrap stack is untouched." >>"$GITHUB_STEP_SUMMARY"

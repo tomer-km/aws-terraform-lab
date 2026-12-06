@@ -1,0 +1,110 @@
+# Weekly drift detection: does AWS still match the code?
+#
+# Someone changes a security group in the console, a resource gets deleted by
+# hand... The plan below finds it. The job fails when Terraform would change
+# anything, and GitHub emails you about failed scheduled runs.
+#
+# Note: GitHub disables scheduled workflows in public repositories after 60
+# days without activity. Re-enable it in the Actions tab if that happens.
+name: drift
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC; an odd minute avoids GitHub's top-of-the-hour queue
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TF_VERSION: "~1.14"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+  TF_VAR_github_repository: ${{ github.repository }}
+  TF_VAR_allowed_http_cidrs: ${{ vars.ALLOWED_HTTP_CIDRS || '["0.0.0.0/0"]' }}
+  TF_VAR_schedule_timezone: ${{ vars.SCHEDULE_TIMEZONE || 'UTC' }}
+  TF_VAR_api_instance_count: ${{ vars.API_INSTANCE_COUNT || '1' }}
+
+jobs:
+  drift:
+    name: Detect drift in infra/lab
+    if: vars.AWS_ACCOUNT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/lab
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # Same read-only role as PR plans. Its trust policy allows the main branch.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-plan
+          role-session-name: freelab-drift-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=freelab-tfstate-${AWS_ACCOUNT_ID}-${AWS_REGION}" \
+            -backend-config="key=lab/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      # After lab-destroy the state is empty and "everything is missing" isn't drift.
+      - name: Is the lab deployed?
+        id: deployed
+        run: |
+          if [[ -z "$(terraform state list 2>/dev/null)" ]]; then
+            echo "::notice::The lab isn't deployed (empty state). Nothing to check."
+            echo "deployed=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "deployed=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      # -lock=false: a read-only check shouldn't block a real apply.
+      - name: terraform plan
+        if: steps.deployed.outputs.deployed == 'true'
+        run: terraform plan -no-color -lock=false -out=tfplan | tee plan.txt
+
+      # Count planned resource changes from the JSON plan. Output changes are
+      # ignored on purpose: a stopped instance has no public IP, so web_url
+      # changes every night and would cause false alarms.
+      - name: Evaluate
+        if: steps.deployed.outputs.deployed == 'true'
+        run: |
+          terraform show -json tfplan >plan.json
+          changes="$(jq '[.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])] | length' plan.json)"
+          drifted="$(jq '[.resource_drift[]?] | length' plan.json)"
+          {
+            echo "### Drift check"
+            echo "- Resources Terraform would change: **${changes}**"
+            echo "- Resources changed outside Terraform (includes stopped instances, which is expected): ${drifted}"
+            if ((changes > 0)); then
+              echo
+              echo '~~~'
+              jq -r '.resource_changes[] | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | "\(.change.actions | join("/")) \(.address)"' plan.json
+              echo '~~~'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          if ((changes > 0)); then
+            echo "::error::Drift detected: $changes resource(s) differ from the code. See the job summary."
+            exit 1
+          fi
+          echo "No drift."

@@ -1,0 +1,27 @@
+# Terraform: never commit state (it can hold secrets) or local settings.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+backend.hcl
+# Do commit .terraform.lock.hcl: it pins exact provider versions and checksums.
+
+# Build output
+dist/
+app/coverage.out
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

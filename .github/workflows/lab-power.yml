@@ -1,0 +1,80 @@
+# Start, stop or inspect the lab from the Actions tab (Run workflow button),
+# including from your phone. Stopped instances use no instance hours; their
+# EBS volumes still count toward the 30 GB storage allowance.
+name: lab-power
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [status, start, stop]
+        default: status
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  power:
+    name: ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: app
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-operator
+          role-session-name: freelab-power-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: ${{ inputs.action }}
+        env:
+          # Best practice: pass inputs through env, never paste ${{ }} into scripts.
+          ACTION: ${{ inputs.action }}
+        run: |
+          ids="$(aws ec2 describe-instances \
+            --filters Name=tag:Project,Values=freelab Name=instance-state-name,Values=pending,running,stopping,stopped \
+            --query 'Reservations[].Instances[].InstanceId' --output text)"
+          if [[ -z "$ids" ]]; then
+            echo "::warning::No lab instances found. Has the terraform workflow applied the lab yet?"
+            exit 0
+          fi
+
+          # shellcheck disable=SC2086 # $ids is a space-separated list on purpose
+          case "$ACTION" in
+            start)
+              aws ec2 start-instances --instance-ids $ids --output text >/dev/null
+              aws ec2 wait instance-running --instance-ids $ids
+              ;;
+            stop)
+              aws ec2 stop-instances --instance-ids $ids --output text >/dev/null
+              aws ec2 wait instance-stopped --instance-ids $ids
+              ;;
+          esac
+
+          # shellcheck disable=SC2086
+          table="$(aws ec2 describe-instances --instance-ids $ids \
+            --query 'Reservations[].Instances[].[Tags[?Key==`Name`]|[0].Value, State.Name, InstanceType, PrivateIpAddress, PublicIpAddress || `-`]' \
+            --output text | sort)"
+          {
+            echo "### Lab: $ACTION"
+            echo
+            echo "| Name | State | Type | Private IP | Public IP |"
+            echo "|---|---|---|---|---|"
+            while read -r name state type private public; do
+              echo "| $name | $state | $type | $private | $public |"
+            done <<<"$table"
+            web_ip="$(awk '$1 ~ /-web$/ && $5 != "-" {print $5}' <<<"$table")"
+            if [[ -n "$web_ip" ]]; then
+              echo
+              echo "App: http://${web_ip}/ (the public IP changes after every stop and start)"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"

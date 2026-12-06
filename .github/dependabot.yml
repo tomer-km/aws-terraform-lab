@@ -1,0 +1,27 @@
+# Dependabot opens pull requests when GitHub Actions, Go or Terraform provider
+# versions have updates. The PR then runs the same tests and Terraform plan as
+# any other change, so you see the impact before merging.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /app
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directories:
+      - /infra/bootstrap
+      - /infra/lab
+    schedule:
+      interval: weekly
+    groups:
+      terraform:
+        patterns: ["*"]

@@ -1,0 +1,239 @@
+# Infrastructure pipeline for the lab stack (infra/lab).
+#
+#   pull request  -> fmt, validate, tflint, checkov, then a plan posted as a
+#                    PR comment (read-only role)
+#   push to main  -> the same checks, then plan and apply in the "infra"
+#                    environment (apply role)
+#
+# The bootstrap stack (infra/bootstrap) is applied once from your laptop; this
+# workflow only checks its formatting and validity.
+name: terraform
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "deploy/freelab-agent.sh" # embedded in the instances' user data
+      - ".github/workflows/terraform.yml"
+  pull_request:
+    paths:
+      - "infra/**"
+      - "deploy/freelab-agent.sh"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TF_VERSION: "~1.14"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  # Variables for infra/lab, from repository variables (Settings > Secrets and
+  # variables > Actions > Variables). Only the first three are required.
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+  TF_VAR_github_repository: ${{ github.repository }}
+  TF_VAR_allowed_http_cidrs: ${{ vars.ALLOWED_HTTP_CIDRS || '["0.0.0.0/0"]' }}
+  TF_VAR_schedule_timezone: ${{ vars.SCHEDULE_TIMEZONE || 'UTC' }}
+  TF_VAR_api_instance_count: ${{ vars.API_INSTANCE_COUNT || '1' }}
+
+jobs:
+  static:
+    name: fmt, validate, tflint, checkov
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          # The wrapper rewrites stdout and breaks scripts that parse it.
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      # -backend=false: validation needs providers but not state, so it runs
+      # without AWS credentials (and works on pull requests from forks).
+      # The plugin cache downloads the AWS provider once for both stacks.
+      - name: terraform validate
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/terraform-plugins
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          for stack in infra/bootstrap infra/lab; do
+            echo "::group::$stack"
+            terraform -chdir="$stack" init -backend=false
+            terraform -chdir="$stack" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v4
+
+      - name: tflint
+        working-directory: infra
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids rate limits when tflint downloads plugins
+        run: |
+          tflint --init --config "$PWD/.tflint.hcl"
+          tflint --recursive --config "$PWD/.tflint.hcl" --format compact
+
+      # Security scan. soft_fail reports findings without failing the build;
+      # deliberate exceptions are documented inline with #checkov:skip comments.
+      - name: checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          framework: terraform
+          quiet: true
+          soft_fail: true
+
+  plan:
+    name: Plan (posted to the PR)
+    # Pull requests from forks get no OIDC token, so they stop at the static checks.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write # to comment the plan
+    defaults:
+      run:
+        working-directory: infra/lab
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-plan
+          role-session-name: freelab-plan-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=freelab-tfstate-${AWS_ACCOUNT_ID}-${AWS_REGION}" \
+            -backend-config="key=lab/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -no-color -lock-timeout=5m -out=tfplan >plan.txt 2>&1
+          code=$?
+          set -e
+          cat plan.txt
+          exit "$code"
+
+      - name: Comment the plan on the pull request
+        if: always() && steps.plan.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.plan.outcome }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "### Terraform plan for \`infra/lab\`: ${OUTCOME}"
+            echo
+            grep -E '^(Plan:|No changes\.|Error:)' plan.txt || true
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            # ~~~ fences, so backticks inside the plan can't break the comment.
+            echo '~~~'
+            tail -c 60000 plan.txt # comments are limited to 65,536 characters
+            echo '~~~'
+            echo "</details>"
+          } >comment.md
+          # Update this workflow's previous comment instead of adding a new one on every push.
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --edit-last --body-file comment.md 2>/dev/null ||
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          cat comment.md >>"$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The apply role trusts only this environment. In GitHub, restrict the
+    # environment to the main branch and, if you like, require a reviewer:
+    # the job then waits for approval before it can touch AWS.
+    environment: infra
+    # Never run two applies at once, and never cancel one halfway.
+    concurrency:
+      group: terraform-lab
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/lab
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check repository variables
+        run: |
+          for v in AWS_ACCOUNT_ID AWS_REGION TF_VAR_alert_email; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::$v is empty. Set the AWS_ACCOUNT_ID, AWS_REGION and ALERT_EMAIL repository variables (README.md, step 3)."
+              exit 1
+            fi
+          done
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/freelab-ci-apply
+          role-session-name: freelab-apply-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=freelab-tfstate-${AWS_ACCOUNT_ID}-${AWS_REGION}" \
+            -backend-config="key=lab/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      # Plan to a file and apply exactly that file, so what was printed is what runs.
+      - name: terraform plan
+        run: terraform plan -no-color -lock-timeout=5m -out=tfplan
+
+      - name: terraform apply
+        run: terraform apply -no-color -lock-timeout=5m tfplan
+
+      - name: Summary
+        run: |
+          {
+            echo "### Lab applied"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| App | $(terraform output -raw web_url) |"
+            echo "| Instance type | $(terraform output -raw instance_type) ($(terraform output -raw architecture)) |"
+            echo "| Web shell | \`$(terraform output -raw web_shell_command)\` |"
+            echo
+            echo "First apply? Confirm the SNS subscription email, then push an app change (or re-run the app workflow) to publish a release."
+          } >>"$GITHUB_STEP_SUMMARY"
