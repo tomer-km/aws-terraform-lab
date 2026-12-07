@@ -31,7 +31,7 @@ data "aws_iam_openid_connect_provider" "github" {
 locals {
   github_oidc_arn = var.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : data.aws_iam_openid_connect_provider.github[0].arn
 
-  repo = var.github_repository
+  repo = coalesce(var.github_oidc_repo_subject, var.github_repository)
 
   ci_roles = {
     plan = {

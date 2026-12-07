@@ -51,3 +51,9 @@ variable "create_github_oidc_provider" {
   description = "Create the GitHub Actions OIDC provider. Set to false if this account already has one for token.actions.githubusercontent.com (only one per URL is allowed)."
   default     = true
 }
+
+variable "github_oidc_repo_subject" {
+  type        = string
+  default     = null
+  description = "Repository part of GitHub's OIDC sub claim when it includes IDs, for example owner@123/name@456. Defaults to github_repository."
+}
