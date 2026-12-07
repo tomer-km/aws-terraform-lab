@@ -8,6 +8,7 @@ provider "aws" {
       Stack       = "lab"
       ManagedBy   = "terraform"
       Repository  = var.github_repository
+      Owner       = "tomer-km"
     }
   }
 }
